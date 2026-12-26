@@ -13,12 +13,18 @@ Features:
 import os
 import time
 import queue
+import threading
+import warnings
 import cv2
 import joblib
 import numpy as np
 import streamlit as st
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfiguration, WebRtcMode
 import av
+
+warnings.filterwarnings("ignore")
+os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 
 import mediapipe as mp
 from mediapipe.tasks import python
@@ -115,15 +121,24 @@ HAND_MODEL_PATH = os.path.join(BASE_DIR, "models", "hand_landmarker.task")
 
 @st.cache_resource
 def load_models():
-    """Loads and caches both models in memory once."""
+    """Loads and caches both models in memory once with precomputed RF leaf lookup."""
     if not os.path.exists(RF_MODEL_PATH):
         st.error(f"Random Forest model not found at: {RF_MODEL_PATH}")
-        return None, None
+        return None, None, None, None
     if not os.path.exists(HAND_MODEL_PATH):
         st.error(f"MediaPipe task model not found at: {HAND_MODEL_PATH}")
-        return None, None
+        return None, None, None, None
 
     rf_model = joblib.load(RF_MODEL_PATH)
+    rf_model.n_jobs = 1
+    rf_trees_data = []
+    for estimator in rf_model.estimators_:
+        tree = estimator.tree_
+        vals = tree.value[:, 0, :].astype(np.float64, copy=True)
+        sums = vals.sum(axis=1, keepdims=True)
+        sums[sums == 0] = 1.0
+        rf_trees_data.append((tree.apply, vals / sums))
+    rf_classes = [str(c) for c in rf_model.classes_]
 
     base_options = python.BaseOptions(model_asset_path=HAND_MODEL_PATH)
     options = vision.HandLandmarkerOptions(
@@ -137,13 +152,22 @@ def load_models():
     detector = vision.HandLandmarker.create_from_options(options)
 
     # Warmup
-    dummy = np.zeros((240, 320, 3), dtype=np.uint8)
+    dummy = np.zeros((192, 256, 3), dtype=np.uint8)
     mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=dummy)
-    detector.detect_for_video(mp_img, 33)
+    init_ts = int(time.perf_counter() * 1000)
+    detector.detect_for_video(mp_img, init_ts)
 
-    return rf_model, detector
+    return rf_model, rf_trees_data, rf_classes, {"detector": detector, "last_ts": init_ts, "lock": threading.Lock()}
 
-rf_model, detector = load_models()
+rf_model, rf_trees_data, rf_classes, detector_state = load_models()
+detector = detector_state["detector"] if detector_state else None
+
+
+def fast_predict_proba(X):
+    acc = np.zeros(len(rf_classes), dtype=np.float64)
+    for apply_fn, leaf_probs in rf_trees_data:
+        acc += leaf_probs[apply_fn(X)[0]]
+    return acc / len(rf_trees_data)
 
 def extract_features_from_hand(hand_landmarks):
     """Exact model normalization: scale = np.max(np.abs(points))"""
@@ -179,13 +203,21 @@ class SignBridgeVideoProcessor(VideoProcessorBase):
         h, w = img.shape[:2]
 
         self.frame_count += 1
-        # Process every frame for fluid tracking
-        small_frame = cv2.resize(img, (320, 240), interpolation=cv2.INTER_LINEAR)
+        if detector_state is None or rf_trees_data is None:
+            return av.VideoFrame.from_ndarray(img, format="bgr24")
+
+        # Process at 256x192 for ultra-fast MediaPipe tracking
+        small_frame = cv2.resize(img, (256, 192), interpolation=cv2.INTER_LINEAR)
         rgb_small = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_small)
 
-        self.timestamp_ms += 33
-        result = detector.detect_for_video(mp_image, self.timestamp_ms)
+        with detector_state["lock"]:
+            current_ts = int(time.perf_counter() * 1000)
+            if current_ts <= detector_state["last_ts"]:
+                detector_state["last_ts"] += 1
+            else:
+                detector_state["last_ts"] = current_ts
+            result = detector.detect_for_video(mp_image, detector_state["last_ts"])
 
         pred_gesture = "no_gesture"
         confidence = 0.0
@@ -218,9 +250,9 @@ class SignBridgeVideoProcessor(VideoProcessorBase):
 
             # Random Forest Inference
             features = extract_features_from_hand(hand)
-            probs = rf_model.predict_proba(features.reshape(1, -1))[0]
+            probs = fast_predict_proba(features.reshape(1, -1))
             best_idx = int(np.argmax(probs))
-            pred_gesture = str(rf_model.classes_[best_idx])
+            pred_gesture = rf_classes[best_idx]
             confidence = float(probs[best_idx])
 
             # Draw tag

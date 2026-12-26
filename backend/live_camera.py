@@ -9,6 +9,11 @@ import numpy as np
 import joblib
 import time
 import os
+import warnings
+
+warnings.filterwarnings("ignore")
+os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
@@ -26,21 +31,41 @@ HAND_MODEL_PATH = os.path.join(MODELS_DIR, "hand_landmarker.task")
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 
-PROCESS_WIDTH = 320
-PROCESS_HEIGHT = 240
+PROCESS_WIDTH = 256
+PROCESS_HEIGHT = 192
 
-DETECT_EVERY = 2
+DETECT_EVERY = 1
 PREDICT_EVERY = 1
 
 # ============================================================
-# LOAD RANDOM FOREST
+# LOAD RANDOM FOREST (WITH FAST PRECOMPUTED LEAF LOOKUP)
 # ============================================================
 
 print("=" * 60)
 print("Loading Random Forest...")
 model = joblib.load(RF_MODEL_PATH)
-print("Random Forest loaded.")
-print("Classes:", len(model.classes_))
+model.n_jobs = 1
+
+rf_trees_data = []
+for estimator in model.estimators_:
+    tree = estimator.tree_
+    vals = tree.value[:, 0, :].astype(np.float64, copy=True)
+    sums = vals.sum(axis=1, keepdims=True)
+    sums[sums == 0] = 1.0
+    rf_trees_data.append((tree.apply, vals / sums))
+rf_classes = [str(c) for c in model.classes_]
+
+
+def fast_predict_proba(X):
+    acc = np.zeros(len(rf_classes), dtype=np.float64)
+    for apply_fn, leaf_probs in rf_trees_data:
+        acc += leaf_probs[apply_fn(X)[0]]
+    return acc / len(rf_trees_data)
+
+
+_ = fast_predict_proba(np.zeros((1, 42), dtype=np.float32))
+print("Random Forest loaded (Fast Tree Lookup Ready).")
+print("Classes:", len(rf_classes))
 
 # ============================================================
 # LOAD MEDIAPIPE
@@ -143,7 +168,8 @@ while True:
             data=rgb_small
         )
 
-        timestamp_ms += 33
+        current_ts = int(time.perf_counter() * 1000)
+        timestamp_ms = timestamp_ms + 1 if current_ts <= timestamp_ms else current_ts
         result = detector.detect_for_video(mp_image, timestamp_ms)
 
         if len(result.hand_landmarks) > 0:
@@ -166,10 +192,10 @@ while True:
                 features = extract_features_from_hand(hand)
                 X = features.reshape(1, -1)
 
-                probabilities = model.predict_proba(X)[0]
-                best_index = np.argmax(probabilities)
-                last_prediction = model.classes_[best_index]
-                last_confidence = probabilities[best_index] * 100
+                probabilities = fast_predict_proba(X)
+                best_index = int(np.argmax(probabilities))
+                last_prediction = rf_classes[best_index]
+                last_confidence = float(probabilities[best_index]) * 100
         else:
             hand_found = False
             last_box = None

@@ -76,11 +76,12 @@ let lastSpokenGesture = null;
 let lastSpokenTime = 0;
 const REPEAT_INTERVAL_MS = 2500;
 
-// Initialize Camera Controller with high-speed inference hook (90ms interval = ~11 FPS)
+// Initialize Camera Controller with high-speed inference hook (65ms interval = ~15 FPS)
 const cameraController = new CameraController(webcamVideo, landmarkCanvas, {
-  inferenceInterval: 90,
+  inferenceInterval: 65,
   onFrameInference: handleFrameInference
 });
+let lastCameraStatus = "idle";
 
 /* -------------------- 1. Initialize Application -------------------- */
 function init() {
@@ -166,6 +167,7 @@ function setupDemoModeSwitcher() {
 
 function setDemoMode(isDemo) {
   apiService.setDemoMode(isDemo);
+  gestureHistory.length = 0;
 
   if (isDemo) {
     btnModeDemo.classList.add("active");
@@ -250,6 +252,7 @@ function setupCameraListeners() {
   btnStartCameraCenter.addEventListener("click", startHandler);
 
   btnStopCamera.addEventListener("click", () => {
+    gestureHistory.length = 0;
     cameraController.stop();
   });
 
@@ -257,6 +260,9 @@ function setupCameraListeners() {
     if (fpsDisplay) {
       fpsDisplay.textContent = `${fps} FPS`;
     }
+
+    if (status === lastCameraStatus) return;
+    lastCameraStatus = status;
 
     if (status === "running") {
       cameraPlaceholder.classList.add("hidden");
@@ -325,7 +331,7 @@ async function handleFrameInference(frameBase64) {
   }
 
   // Update telemetry HUD
-  if (hudLatency && prediction.latencyMs) {
+  if (hudLatency && typeof prediction.latencyMs === "number") {
     hudLatency.textContent = `${prediction.latencyMs} ms`;
   }
 
@@ -342,7 +348,9 @@ function getStabilizedGestureId(gestureId, confidence) {
     gestureHistory.push({ id: "no_gesture", conf: confidence });
     if (gestureHistory.length > HISTORY_SIZE) gestureHistory.shift();
     const countNoGesture = gestureHistory.filter(i => i.id === "no_gesture").length;
-    return countNoGesture >= 2 ? "no_gesture" : (gestureHistory[0]?.id || "no_gesture");
+    if (countNoGesture >= 2) return "no_gesture";
+    const lastValid = [...gestureHistory].reverse().find(i => i.id !== "no_gesture");
+    return lastValid ? lastValid.id : "no_gesture";
   }
 
   gestureHistory.push({ id: gestureId, conf: confidence });
@@ -364,7 +372,9 @@ function getStabilizedGestureId(gestureId, confidence) {
 }
 
 function applyRecognitionResult(result) {
-  const stableId = result.gesture;
+  const stableId = result.isSimulated
+    ? result.gesture
+    : getStabilizedGestureId(result.gesture, result.confidence);
 
   const gestureClass = GESTURE_CLASSES.find(g => g.id === stableId) || {
     id: stableId,

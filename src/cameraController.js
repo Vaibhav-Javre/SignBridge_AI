@@ -44,9 +44,9 @@ export class CameraController {
     this.smoothBbox = null;
     this.noHandCounter = 0;
 
-    // Inference scheduling (Fast ~10-12 FPS real-time pipeline, zero backlog)
+    // Inference scheduling (Fast ~15 FPS real-time pipeline, zero backlog)
     this.isInferring = false;
-    this.inferenceInterval = options.inferenceInterval || 90;
+    this.inferenceInterval = options.inferenceInterval || 65;
     this.lastInferenceTime = 0;
     this.onFrameInference = options.onFrameInference || null;
 
@@ -97,12 +97,12 @@ export class CameraController {
       });
 
       this.video.srcObject = this.stream;
-      await new Promise((resolve) => {
+      await new Promise((resolve, reject) => {
         this.video.onloadedmetadata = () => {
           this.video.play().then(() => {
             this.adjustViewportAspect();
             resolve();
-          });
+          }).catch(reject);
         };
       });
 
@@ -175,11 +175,10 @@ export class CameraController {
   }
 
   /**
-   * Ultra-fast lightweight JPEG frame capture (256x192 @ 0.48 JPEG)
-   * Featherweight payload (~4-5KB) transfers in ~20ms even over mobile 4G/5G tunnels!
+   * Captures the current mirrored video frame onto the reusable 256x192 offscreen canvas.
    */
-  captureFrameBase64() {
-    if (!this.isActive || !this.video.videoWidth) return null;
+  _drawCaptureFrame() {
+    if (!this.isActive || !this.video.videoWidth) return false;
 
     const w = this.captureCanvas.width;
     const h = this.captureCanvas.height;
@@ -191,7 +190,29 @@ export class CameraController {
     }
     this.captureCtx.drawImage(this.video, 0, 0, w, h);
     this.captureCtx.restore();
+    return true;
+  }
 
+  /**
+   * Ultra-fast binary JPEG Blob capture (256x192 @ 0.48 JPEG, ~3-5KB).
+   * Eliminates base64 (+33% size) and JSON overhead for lowest HTTP latency.
+   */
+  captureFrameBlob() {
+    if (!this._drawCaptureFrame()) return Promise.resolve(null);
+
+    if (typeof this.captureCanvas.toBlob === "function") {
+      return new Promise((resolve) => {
+        this.captureCanvas.toBlob((blob) => resolve(blob), "image/jpeg", 0.48);
+      });
+    }
+    return Promise.resolve(this.captureCanvas.toDataURL("image/jpeg", 0.48));
+  }
+
+  /**
+   * Legacy base64 capture retained for compatibility.
+   */
+  captureFrameBase64() {
+    if (!this._drawCaptureFrame()) return null;
     return this.captureCanvas.toDataURL("image/jpeg", 0.48);
   }
 
@@ -229,17 +250,19 @@ export class CameraController {
     // Draw smoothed 60 FPS overlay on canvas
     this.drawOverlay();
 
-    // Trigger AI inference with ~65ms minimum pacing (max ~15 FPS) to eliminate mobile network bufferbloat
-    const minInterval = 65;
+    // Trigger AI inference honoring configured interval (prevents request backlog)
+    const minInterval = this.inferenceInterval;
     if (this.onFrameInference && !this.isInferring && (now - this.lastInferenceTime >= minInterval)) {
-      const frameData = this.captureFrameBase64();
-      if (frameData) {
-        this.isInferring = true;
-        this.lastInferenceTime = now;
-        this.onFrameInference(frameData).finally(() => {
+      this.isInferring = true;
+      this.lastInferenceTime = now;
+      this.captureFrameBlob()
+        .then((framePayload) => {
+          if (!framePayload || !this.isActive) return;
+          return this.onFrameInference(framePayload);
+        })
+        .finally(() => {
           this.isInferring = false;
         });
-      }
     }
 
     this.animationFrameId = requestAnimationFrame(this.loop);
@@ -247,6 +270,16 @@ export class CameraController {
 
   drawOverlay() {
     if (!this.ctx || !this.canvas) return;
+
+    // Keep overlay canvas synchronized if layout resized after initial metadata load
+    if (this.video) {
+      const rect = this.video.getBoundingClientRect();
+      if (rect.width && rect.height && (Math.abs(this.canvas.width - rect.width) > 1 || Math.abs(this.canvas.height - rect.height) > 1)) {
+        this.canvas.width = rect.width;
+        this.canvas.height = rect.height;
+      }
+    }
+
     const width = this.canvas.width;
     const height = this.canvas.height;
     this.ctx.clearRect(0, 0, width, height);
@@ -343,12 +376,16 @@ export class CameraController {
 
         // Badge Pill
         this.ctx.fillStyle = "rgba(16, 185, 129, 0.95)";
-        this.ctx.beginPath();
         const tagW = 110;
         const tagH = 22;
         const tagY = Math.max(0, by - tagH - 4);
-        this.ctx.roundRect ? this.ctx.roundRect(bx, tagY, tagW, tagH, 4) : this.ctx.fillRect(bx, tagY, tagW, tagH);
-        this.ctx.fill();
+        if (this.ctx.roundRect) {
+          this.ctx.beginPath();
+          this.ctx.roundRect(bx, tagY, tagW, tagH, 4);
+          this.ctx.fill();
+        } else {
+          this.ctx.fillRect(bx, tagY, tagW, tagH);
+        }
 
         this.ctx.fillStyle = "#ffffff";
         this.ctx.font = "bold 11px system-ui, sans-serif";

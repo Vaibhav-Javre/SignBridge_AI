@@ -6,12 +6,12 @@ and Random Forest Classifier trained on HaGRID.
 Features:
 - vision.RunningMode.VIDEO with continuous temporal tracking (~10ms detection)
 - Exact model feature extraction: scale = np.max(np.abs(points))
-- High-speed 320x240 processing
-- Zero-delay single-pass prediction (model.predict_proba)
+- High-speed 256x192 processing (zero-resize when client captures at 256x192)
+- Precomputed leaf-probability lookup for ~1.6ms single-pass Random Forest inference
+- Dual payload support: raw binary image/jpeg (fastest) and JSON base64
 """
 
 import os
-import sys
 import time
 import base64
 import warnings
@@ -51,15 +51,44 @@ PROCESS_HEIGHT = 192
 
 # Global Model holders and thread-safety lock
 model = None
+rf_trees_data = None
+rf_classes = None
 detector = None
 timestamp_ms = 0
 inference_lock = threading.Lock()
+
+
+def build_fast_rf_lookup(rf_model):
+    """Precompute normalized leaf class probabilities for each tree to avoid joblib/sklearn per-call overhead."""
+    rf_model.n_jobs = 1
+    trees_data = []
+    for estimator in rf_model.estimators_:
+        tree = estimator.tree_
+        vals = tree.value[:, 0, :].astype(np.float64, copy=True)
+        sums = vals.sum(axis=1, keepdims=True)
+        sums[sums == 0] = 1.0
+        trees_data.append((tree.apply, vals / sums))
+    classes = [str(c) for c in rf_model.classes_]
+    return trees_data, classes
+
+
+def fast_predict_proba(X):
+    """Exact probability average across trees using precomputed leaf distributions (~1.6ms vs ~90ms)."""
+    n_classes = len(rf_classes)
+    acc = np.zeros(n_classes, dtype=np.float64)
+    for apply_fn, leaf_probs in rf_trees_data:
+        acc += leaf_probs[apply_fn(X)[0]]
+    return acc / len(rf_trees_data)
+
 
 print("=" * 60)
 print("[SignBridge] Loading Random Forest Classifier...")
 if os.path.exists(RF_MODEL_PATH):
     model = joblib.load(RF_MODEL_PATH)
-    print(f"[SignBridge] Random Forest loaded successfully. Classes: {len(model.classes_)}")
+    rf_trees_data, rf_classes = build_fast_rf_lookup(model)
+    # Warm up RF lookup path
+    _ = fast_predict_proba(np.zeros((1, 42), dtype=np.float32))
+    print(f"[SignBridge] Random Forest loaded successfully. Classes: {len(rf_classes)} (Fast Tree Lookup Ready)")
 else:
     print(f"[SignBridge] ERROR: Model not found at {RF_MODEL_PATH}")
 
@@ -76,13 +105,13 @@ if os.path.exists(HAND_MODEL_PATH) and python is not None:
     )
     detector = vision.HandLandmarker.create_from_options(options)
     print("[SignBridge] MediaPipe HandLandmarker loaded successfully in VIDEO mode.")
-    
+
     # Warmup
     try:
         dummy = np.zeros((PROCESS_HEIGHT, PROCESS_WIDTH, 3), dtype=np.uint8)
         mp_dummy = mp.Image(image_format=mp.ImageFormat.SRGB, data=dummy)
-        detector.detect_for_video(mp_dummy, 33)
-        timestamp_ms = 33
+        timestamp_ms = int(time.perf_counter() * 1000)
+        detector.detect_for_video(mp_dummy, timestamp_ms)
         print("[SignBridge] MediaPipe warm-up complete.")
     except Exception as e:
         print(f"[SignBridge] Warm-up note: {e}")
@@ -91,67 +120,74 @@ else:
 
 print("=" * 60)
 
+
 def extract_features_from_hand(hand_landmarks):
     """
     Exact feature extraction matching model training:
     1. Wrist-relative translation
     2. Scale normalization: scale = np.max(np.abs(points))
-    3. Flatten into 42 features
+    3. Flatten into (1, 42) float32 features
     """
     points = np.array(
         [[lm.x, lm.y] for lm in hand_landmarks],
         dtype=np.float32
     )
 
-    # Wrist
-    wrist = points[0]
-
-    # Wrist-relative
-    points = points - wrist
+    # Wrist-relative translation
+    points -= points[0]
 
     # Scale normalization
     scale = np.max(np.abs(points))
-
     if scale > 0:
-        points = points / scale
+        points /= scale
 
-    return points.flatten()
+    return points.reshape(1, -1)
+
 
 @app.route("/api/health", methods=["GET"])
 def health():
     return jsonify({
-        "status": "online",
+        "status": "online" if (model is not None and detector is not None) else "degraded",
         "service": "SignBridge Ultra-Fast ML Engine",
         "rf_model_loaded": model is not None,
         "mediapipe_loaded": detector is not None,
         "mode": "VIDEO_STREAM",
-        "classes_count": len(model.classes_) if model is not None else 0,
-        "classes": list(model.classes_) if model is not None else []
+        "classes_count": len(rf_classes) if rf_classes is not None else 0,
+        "classes": rf_classes if rf_classes is not None else []
     })
+
 
 @app.route("/api/predict", methods=["POST"])
 def predict():
     global timestamp_ms
     start_time = time.perf_counter()
 
-    data = request.get_json(silent=True)
-    if not data or "image" not in data:
-        return jsonify({"error": "Missing 'image' in payload"}), 400
+    if model is None or detector is None or rf_trees_data is None:
+        return jsonify({"error": "ML models are not loaded on the server."}), 503
 
     try:
-        # 1. Fast base64 decode
-        img_b64 = data["image"]
-        if "," in img_b64:
-            img_b64 = img_b64.split(",", 1)[1]
+        # 1. Decode image from either raw binary JPEG (fastest) or JSON base64
+        content_type = (request.content_type or "").lower()
+        if content_type.startswith("image/") or content_type == "application/octet-stream":
+            img_bytes = request.get_data()
+            if not img_bytes:
+                return jsonify({"error": "Empty binary image payload"}), 400
+        else:
+            data = request.get_json(silent=True)
+            if not data or "image" not in data:
+                return jsonify({"error": "Missing 'image' in payload"}), 400
+            img_b64 = data["image"]
+            if "," in img_b64:
+                img_b64 = img_b64.split(",", 1)[1]
+            img_bytes = base64.b64decode(img_b64)
 
-        img_bytes = base64.b64decode(img_b64)
         nparr = np.frombuffer(img_bytes, np.uint8)
         frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
         if frame is None:
             return jsonify({"error": "Failed to decode image"}), 400
 
-        # Resize to 320x240 for ultra-fast MediaPipe inference
+        # Skip resize if client already sent 256x192
         h, w = frame.shape[:2]
         if w != PROCESS_WIDTH or h != PROCESS_HEIGHT:
             small_frame = cv2.resize(frame, (PROCESS_WIDTH, PROCESS_HEIGHT), interpolation=cv2.INTER_LINEAR)
@@ -161,18 +197,16 @@ def predict():
         rgb_small = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_small)
 
-        # Real monotonic millisecond timestamp for MediaPipe VIDEO mode
-        current_ts = int(time.perf_counter() * 1000)
-        if current_ts <= timestamp_ms:
-            timestamp_ms += 1
-        else:
-            timestamp_ms = current_ts
-
-        # Thread-safe MediaPipe tracking & RF inference
+        # Thread-safe monotonic timestamp + MediaPipe tracking
         with inference_lock:
+            current_ts = int(time.perf_counter() * 1000)
+            if current_ts <= timestamp_ms:
+                timestamp_ms += 1
+            else:
+                timestamp_ms = current_ts
             result = detector.detect_for_video(mp_image, timestamp_ms)
 
-        if not result.hand_landmarks or len(result.hand_landmarks) == 0:
+        if not result.hand_landmarks:
             latency_ms = round((time.perf_counter() - start_time) * 1000, 1)
             return jsonify({
                 "gesture": "no_gesture",
@@ -184,26 +218,24 @@ def predict():
             })
 
         hand = result.hand_landmarks[0]
-        landmarks_2d = [[lm.x, lm.y] for lm in hand]
+        landmarks_2d = [[round(lm.x, 4), round(lm.y, 4)] for lm in hand]
 
         # Calculate Bounding Box
         xs = [lm.x for lm in hand]
         ys = [lm.y for lm in hand]
         pad = 0.04
-        min_x = max(0.0, min(xs) - pad)
-        max_x = min(1.0, max(xs) + pad)
-        min_y = max(0.0, min(ys) - pad)
-        max_y = min(1.0, max(ys) + pad)
-        bbox = [round(min_x, 4), round(min_y, 4), round(max_x, 4), round(max_y, 4)]
+        bbox = [
+            round(max(0.0, min(xs) - pad), 4),
+            round(max(0.0, min(ys) - pad), 4),
+            round(min(1.0, max(xs) + pad), 4),
+            round(min(1.0, max(ys) + pad), 4)
+        ]
 
-        # Extract normalized 42 features
-        features = extract_features_from_hand(hand)
-        X = features.reshape(1, -1)
-
-        # Single-pass Random Forest
-        probabilities = model.predict_proba(X)[0]
+        # Extract normalized 42 features and run fast Random Forest lookup
+        X = extract_features_from_hand(hand)
+        probabilities = fast_predict_proba(X)
         best_index = int(np.argmax(probabilities))
-        predicted_gesture = str(model.classes_[best_index])
+        predicted_gesture = rf_classes[best_index]
         confidence = float(probabilities[best_index])
 
         latency_ms = round((time.perf_counter() - start_time) * 1000, 1)
@@ -212,13 +244,14 @@ def predict():
             "gesture": predicted_gesture,
             "confidence": round(confidence, 3),
             "text": predicted_gesture.replace("_", " ").upper(),
-            "landmarks": [[round(pt[0], 4), round(pt[1], 4)] for pt in landmarks_2d],
+            "landmarks": landmarks_2d,
             "bbox": bbox,
             "latency_ms": latency_ms
         })
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))

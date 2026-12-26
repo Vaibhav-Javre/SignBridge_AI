@@ -1,12 +1,14 @@
 import { defineConfig } from 'vite';
 
+const backendTarget = process.env.BACKEND_URL || 'http://127.0.0.1:5000';
+
 export default defineConfig({
   server: {
     host: '0.0.0.0',
-    port: 5173,
+    port: Number(process.env.VITE_PORT) || 5173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:5000',
+        target: backendTarget,
         changeOrigin: true,
         secure: false
       }
@@ -24,7 +26,7 @@ export default defineConfig({
     port: 4173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:5000',
+        target: backendTarget,
         changeOrigin: true,
         secure: false
       }

@@ -104,6 +104,9 @@ export class ApiService {
 
       if (response.ok) {
         const data = await response.json();
+        if (!data || typeof data.rf_model_loaded !== "boolean") {
+          throw new Error("Unexpected service on API port (not SignBridge backend)");
+        }
         this.connectionStatus = "connected";
         this.lastError = null;
         return { connected: true, data };
@@ -120,27 +123,26 @@ export class ApiService {
 
   /**
    * Predicts gesture for the captured frame.
-   * In Live Backend Mode: Sends base64 JPEG to POST /api/predict
+   * In Live Backend Mode: Sends binary JPEG Blob (or base64 JSON fallback) to POST /api/predict
    * In Demo Mode: Returns clearly labeled simulated data
    */
-  async predictFrame(imageDataBase64) {
+  async predictFrame(framePayload) {
     if (this.isDemoMode) {
       return this.getSimulatedPrediction();
     }
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 1400);
+    const reqStart = performance.now();
 
     try {
+      const isBinary = typeof Blob !== "undefined" && framePayload instanceof Blob;
       const response = await fetch(`${this.baseUrl}/api/predict`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Accept": "application/json"
-        },
-        body: JSON.stringify({
-          image: imageDataBase64
-        }),
+        headers: isBinary
+          ? { "Content-Type": "image/jpeg", "Accept": "application/json" }
+          : { "Content-Type": "application/json", "Accept": "application/json" },
+        body: isBinary ? framePayload : JSON.stringify({ image: framePayload }),
         signal: controller.signal
       });
       clearTimeout(timeoutId);
@@ -151,6 +153,7 @@ export class ApiService {
       }
 
       const data = await response.json();
+      const roundTripMs = Math.round(performance.now() - reqStart);
       return {
         success: true,
         isSimulated: false,
@@ -160,7 +163,8 @@ export class ApiService {
         text: data.text || data.gesture || "Unknown",
         landmarks: data.landmarks || null,
         bbox: data.bbox || null,
-        latencyMs: data.latency_ms || null
+        latencyMs: typeof data.latency_ms === "number" ? data.latency_ms : roundTripMs,
+        roundTripMs
       };
     } catch (err) {
       clearTimeout(timeoutId);
