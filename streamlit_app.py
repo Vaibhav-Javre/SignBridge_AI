@@ -123,7 +123,7 @@ HAND_MODEL_PATH = os.path.join(BASE_DIR, "models", "hand_landmarker.task")
 
 @st.cache_resource
 def load_models():
-    """Loads and caches both models in memory once with memory-efficient float32 RF leaf lookup."""
+    """Loads and caches both models in memory once with zero-copy RF leaf lookup."""
     if not os.path.exists(RF_MODEL_PATH):
         st.error(f"Random Forest model not found at: {RF_MODEL_PATH}")
         return None, None, None
@@ -133,13 +133,7 @@ def load_models():
 
     rf_model = joblib.load(RF_MODEL_PATH)
     rf_model.n_jobs = 1
-    rf_trees_data = []
-    for estimator in rf_model.estimators_:
-        tree = estimator.tree_
-        vals = tree.value[:, 0, :].astype(np.float32, copy=True)
-        sums = vals.sum(axis=1, keepdims=True)
-        sums[sums == 0] = 1.0
-        rf_trees_data.append((tree.apply, vals / sums))
+    rf_trees_data = [(estimator.tree_.apply, estimator.tree_.value) for estimator in rf_model.estimators_]
     rf_classes = [str(c) for c in rf_model.classes_]
     del rf_model
     gc.collect()
@@ -168,9 +162,12 @@ detector = detector_state["detector"] if detector_state else None
 
 
 def fast_predict_proba(X):
-    acc = np.zeros(len(rf_classes), dtype=np.float32)
-    for apply_fn, leaf_probs in rf_trees_data:
-        acc += leaf_probs[apply_fn(X)[0]]
+    acc = np.zeros(len(rf_classes), dtype=np.float64)
+    for apply_fn, values in rf_trees_data:
+        v = values[apply_fn(X)[0], 0]
+        s = v.sum()
+        if s > 0:
+            acc += v / s
     return acc / len(rf_trees_data)
 
 def extract_features_from_hand(hand_landmarks):
