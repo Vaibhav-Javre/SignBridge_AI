@@ -11,6 +11,8 @@ Features:
 """
 
 import os
+import gc
+import json
 import time
 import queue
 import threading
@@ -121,24 +123,26 @@ HAND_MODEL_PATH = os.path.join(BASE_DIR, "models", "hand_landmarker.task")
 
 @st.cache_resource
 def load_models():
-    """Loads and caches both models in memory once with precomputed RF leaf lookup."""
+    """Loads and caches both models in memory once with memory-efficient float32 RF leaf lookup."""
     if not os.path.exists(RF_MODEL_PATH):
         st.error(f"Random Forest model not found at: {RF_MODEL_PATH}")
-        return None, None, None, None
+        return None, None, None
     if not os.path.exists(HAND_MODEL_PATH):
         st.error(f"MediaPipe task model not found at: {HAND_MODEL_PATH}")
-        return None, None, None, None
+        return None, None, None
 
     rf_model = joblib.load(RF_MODEL_PATH)
     rf_model.n_jobs = 1
     rf_trees_data = []
     for estimator in rf_model.estimators_:
         tree = estimator.tree_
-        vals = tree.value[:, 0, :].astype(np.float64, copy=True)
+        vals = tree.value[:, 0, :].astype(np.float32, copy=True)
         sums = vals.sum(axis=1, keepdims=True)
         sums[sums == 0] = 1.0
         rf_trees_data.append((tree.apply, vals / sums))
     rf_classes = [str(c) for c in rf_model.classes_]
+    del rf_model
+    gc.collect()
 
     base_options = python.BaseOptions(model_asset_path=HAND_MODEL_PATH)
     options = vision.HandLandmarkerOptions(
@@ -157,14 +161,14 @@ def load_models():
     init_ts = int(time.perf_counter() * 1000)
     detector.detect_for_video(mp_img, init_ts)
 
-    return rf_model, rf_trees_data, rf_classes, {"detector": detector, "last_ts": init_ts, "lock": threading.Lock()}
+    return rf_trees_data, rf_classes, {"detector": detector, "last_ts": init_ts, "lock": threading.Lock()}
 
-rf_model, rf_trees_data, rf_classes, detector_state = load_models()
+rf_trees_data, rf_classes, detector_state = load_models()
 detector = detector_state["detector"] if detector_state else None
 
 
 def fast_predict_proba(X):
-    acc = np.zeros(len(rf_classes), dtype=np.float64)
+    acc = np.zeros(len(rf_classes), dtype=np.float32)
     for apply_fn, leaf_probs in rf_trees_data:
         acc += leaf_probs[apply_fn(X)[0]]
     return acc / len(rf_trees_data)
@@ -290,7 +294,7 @@ st.sidebar.markdown("---")
 st.sidebar.markdown("**⚡ Model Specifications**")
 st.sidebar.markdown("- **Hand Landmarker**: MediaPipe Video Tasks")
 st.sidebar.markdown("- **Classifier**: Random Forest (19 HaGRID classes)")
-st.sidebar.markdown("- **Host**: Streamlit Community Cloud (Free 1GB RAM)")
+st.sidebar.markdown("- **Host**: Streamlit Community Cloud")
 
 # ============================================================
 # MAIN UI LAYOUT
@@ -314,59 +318,51 @@ with col_video:
         async_processing=True
     )
 
+def trigger_tts(phrase, lang_code):
+    safe_phrase = json.dumps(phrase)
+    safe_lang = json.dumps(lang_code)
+    return f"""
+    <script>
+        (function() {{
+            const synth = (window.parent && window.parent.speechSynthesis) || window.speechSynthesis;
+            if (!synth) return;
+            synth.cancel();
+            const u = new SpeechSynthesisUtterance({safe_phrase});
+            u.lang = {safe_lang};
+            synth.speak(u);
+        }})();
+    </script>
+    """
+
+
 with col_result:
     st.subheader("🎯 Recognition Dashboard")
-    
-    current_pred = "no_gesture"
-    current_conf = 0.0
+    metric_placeholder = st.empty()
+    progress_placeholder = st.empty()
+    manual_btn_clicked = st.button("🔊 Pronounce / Repeat Text", use_container_width=True)
+    tts_placeholder = st.empty()
 
-    try:
-        data = result_queue.get_nowait()
-        current_pred = data["gesture"]
-        current_conf = data["confidence"]
-    except queue.Empty:
-        pass
+    def render_dashboard(pred, conf):
+        info = GESTURE_INFO.get(pred, GESTURE_INFO["no_gesture"])
+        display_title = info[lang_key]
+        speech_phrase = info[f"tts_{lang_key}"]
+        metric_placeholder.markdown(f"""
+        <div class="metric-card">
+            <div class="metric-label">DETECTED GESTURE ({selected_lang})</div>
+            <div class="metric-value">{display_title}</div>
+            <span class="badge-pill">Confidence: {conf*100:.1f}%</span>
+        </div>
+        """, unsafe_allow_html=True)
+        progress_placeholder.progress(min(1.0, max(0.0, conf)))
+        return speech_phrase
 
-    info = GESTURE_INFO.get(current_pred, GESTURE_INFO["no_gesture"])
-    display_title = info[lang_key]
-    speech_phrase = info[f"tts_{lang_key}"]
+    current_pred = st.session_state.get("last_pred", "no_gesture")
+    current_conf = st.session_state.get("last_conf", 0.0)
+    speech_phrase = render_dashboard(current_pred, current_conf)
 
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-label">DETECTED GESTURE ({selected_lang})</div>
-        <div class="metric-value">{display_title}</div>
-        <span class="badge-pill">Confidence: {current_conf*100:.1f}%</span>
-    </div>
-    """, unsafe_allow_html=True)
-
-    # Confidence progress bar
-    st.progress(min(1.0, max(0.0, current_conf)))
-
-    # Manual Pronounce / Repeat Button
-    st.markdown("###")
-    if st.button("🔊 Pronounce / Repeat Text", use_container_width=True):
-        st.components.v1.html(f"""
-        <script>
-            window.speechSynthesis.cancel();
-            const u = new SpeechSynthesisUtterance("{speech_phrase}");
-            u.lang = "{voice_lang_code}";
-            window.speechSynthesis.speak(u);
-        </script>
-        """, height=0)
-
-    # Auto-Pronounce Script injection
-    if auto_speak and current_pred != "no_gesture" and current_conf >= 0.55:
-        st.components.v1.html(f"""
-        <script>
-            if (!window._lastSpoken || window._lastSpoken !== "{current_pred}" || {str(repeat_speak).lower()}) {{
-                window.speechSynthesis.cancel();
-                const u = new SpeechSynthesisUtterance("{speech_phrase}");
-                u.lang = "{voice_lang_code}";
-                window.speechSynthesis.speak(u);
-                window._lastSpoken = "{current_pred}";
-            }}
-        </script>
-        """, height=0)
+    if manual_btn_clicked:
+        with tts_placeholder:
+            st.components.v1.html(trigger_tts(speech_phrase, voice_lang_code), height=0)
 
 # ============================================================
 # VOCABULARY ACCORDION (19 GESTURES)
@@ -380,3 +376,39 @@ with st.expander("📚 Supported Gesture Classes & Vocabulary (19 HaGRID Signs)"
         with cols[idx % 4]:
             st.markdown(f"**{gdata['en']}** / *{gdata['mr']}*")
             st.caption(gdata[f"tts_{lang_key}"])
+
+# ============================================================
+# LIVE DASHBOARD POLLING LOOP (WHILE WEBRTC IS STREAMING)
+# ============================================================
+if webrtc_ctx.state.playing:
+    last_spoken = None
+    last_spoken_time = 0.0
+    last_no_hand_time = 0.0
+
+    while webrtc_ctx.state.playing:
+        try:
+            data = result_queue.get(timeout=0.2)
+            pred = data["gesture"]
+            conf = data["confidence"]
+        except queue.Empty:
+            continue
+
+        st.session_state["last_pred"] = pred
+        st.session_state["last_conf"] = conf
+        phrase = render_dashboard(pred, conf)
+
+        now = time.monotonic()
+        if auto_speak and pred != "no_gesture" and conf >= 0.55:
+            should_speak = (pred != last_spoken) or (repeat_speak and (now - last_spoken_time >= 2.5))
+            if should_speak:
+                last_spoken = pred
+                last_spoken_time = now
+                with tts_placeholder:
+                    st.components.v1.html(trigger_tts(phrase, voice_lang_code), height=0)
+        elif pred == "no_gesture":
+            if last_no_hand_time == 0.0:
+                last_no_hand_time = now
+            elif now - last_no_hand_time > 0.5:
+                last_spoken = None
+        if pred != "no_gesture":
+            last_no_hand_time = 0.0
