@@ -18,7 +18,6 @@ import queue
 import threading
 import warnings
 import cv2
-import joblib
 import numpy as np
 import streamlit as st
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfiguration, WebRtcMode
@@ -118,24 +117,30 @@ GESTURE_INFO = {
 # MODEL LOADING (CACHED)
 # ============================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-RF_MODEL_PATH = os.path.join(BASE_DIR, "models", "signbridge_random_forest.pkl")
+PORTABLE_RF_PATH = os.path.join(BASE_DIR, "models", "signbridge_rf_portable.npz")
 HAND_MODEL_PATH = os.path.join(BASE_DIR, "models", "hand_landmarker.task")
 
 @st.cache_resource
 def load_models():
-    """Loads and caches both models in memory once with zero-copy RF leaf lookup."""
-    if not os.path.exists(RF_MODEL_PATH):
-        st.error(f"Random Forest model not found at: {RF_MODEL_PATH}")
-        return None, None, None
+    """Loads portable NumPy Random Forest (zero sklearn pickle dependency) + MediaPipe."""
+    if not os.path.exists(PORTABLE_RF_PATH):
+        st.error(f"Portable Random Forest model not found at: {PORTABLE_RF_PATH}")
+        return None, None
     if not os.path.exists(HAND_MODEL_PATH):
         st.error(f"MediaPipe task model not found at: {HAND_MODEL_PATH}")
-        return None, None, None
+        return None, None
 
-    rf_model = joblib.load(RF_MODEL_PATH)
-    rf_model.n_jobs = 1
-    rf_trees_data = [(estimator.tree_.apply, estimator.tree_.value) for estimator in rf_model.estimators_]
-    rf_classes = [str(c) for c in rf_model.classes_]
-    del rf_model
+    with np.load(PORTABLE_RF_PATH, allow_pickle=False) as data:
+        rf_state = {
+            "classes": [str(c) for c in data["classes"]],
+            "offsets": data["offsets"],
+            "children_left": data["children_left"],
+            "children_right": data["children_right"],
+            "feature": data["feature"],
+            "threshold": data["threshold"],
+            "leaf_map": data["leaf_map"],
+            "leaf_probs": data["leaf_probs"],
+        }
     gc.collect()
 
     base_options = python.BaseOptions(model_asset_path=HAND_MODEL_PATH)
@@ -155,20 +160,31 @@ def load_models():
     init_ts = int(time.perf_counter() * 1000)
     detector.detect_for_video(mp_img, init_ts)
 
-    return rf_trees_data, rf_classes, {"detector": detector, "last_ts": init_ts, "lock": threading.Lock()}
+    return rf_state, {"detector": detector, "last_ts": init_ts, "lock": threading.Lock()}
 
-rf_trees_data, rf_classes, detector_state = load_models()
+rf_state, detector_state = load_models()
+rf_classes = rf_state["classes"] if rf_state else None
 detector = detector_state["detector"] if detector_state else None
 
 
-def fast_predict_proba(X):
-    acc = np.zeros(len(rf_classes), dtype=np.float64)
-    for apply_fn, values in rf_trees_data:
-        v = values[apply_fn(X)[0], 0]
-        s = v.sum()
-        if s > 0:
-            acc += v / s
-    return acc / len(rf_trees_data)
+def fast_predict_proba(x_1d):
+    offsets = rf_state["offsets"]
+    feature = rf_state["feature"]
+    threshold = rf_state["threshold"]
+    children_left = rf_state["children_left"]
+    children_right = rf_state["children_right"]
+    nodes = offsets.copy()
+
+    while True:
+        feat = feature[nodes]
+        active = feat >= 0
+        if not np.any(active):
+            break
+        anodes = nodes[active]
+        go_left = x_1d[feat[active]] <= threshold[anodes]
+        nodes[active] = offsets[active] + np.where(go_left, children_left[anodes], children_right[anodes])
+
+    return rf_state["leaf_probs"][rf_state["leaf_map"][nodes]].mean(axis=0)
 
 def extract_features_from_hand(hand_landmarks):
     """Exact model normalization: scale = np.max(np.abs(points))"""
@@ -204,7 +220,7 @@ class SignBridgeVideoProcessor(VideoProcessorBase):
         h, w = img.shape[:2]
 
         self.frame_count += 1
-        if detector_state is None or rf_trees_data is None:
+        if detector_state is None or rf_state is None:
             return av.VideoFrame.from_ndarray(img, format="bgr24")
 
         # Process at 256x192 for ultra-fast MediaPipe tracking
@@ -251,7 +267,7 @@ class SignBridgeVideoProcessor(VideoProcessorBase):
 
             # Random Forest Inference
             features = extract_features_from_hand(hand)
-            probs = fast_predict_proba(features.reshape(1, -1))
+            probs = fast_predict_proba(features)
             best_idx = int(np.argmax(probs))
             pred_gesture = rf_classes[best_idx]
             confidence = float(probs[best_idx])
